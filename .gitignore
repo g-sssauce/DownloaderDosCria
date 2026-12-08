@@ -1,0 +1,18 @@
+# Gerados pelo PyInstaller
+build/
+dist/
+*.exe
+*.rar
+*.pkg
+
+# Baixados pelo programa / temporários
+ffmpeg/
+_to_delete/
+*.bak
+*.part
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
