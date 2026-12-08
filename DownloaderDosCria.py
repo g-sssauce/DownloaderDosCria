@@ -8,14 +8,96 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+import re
 import shutil
 import subprocess
 import zipfile
+import importlib.machinery
 from pathlib import Path
 from threading import Thread
 
 import requests
-import yt_dlp
+
+APP_NAME = "DownloaderDosCria"
+IS_FROZEN = getattr(sys, "frozen", False)
+IS_WINDOWS = os.name == "nt"
+
+# Pasta fixa de dados (FFmpeg, Deno, atualizações do yt-dlp)
+if IS_WINDOWS and os.environ.get("LOCALAPPDATA"):
+    DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / APP_NAME
+else:
+    DATA_DIR = Path.home() / f".{APP_NAME.lower()}"
+YTDLP_DIR = DATA_DIR / "yt-dlp"
+YTDLP_POINTER = YTDLP_DIR / "atual.txt"
+
+
+# ---------------- yt-dlp atualizável ----------------
+# O botão "Atualizar Sistema" baixa a versão nova do yt-dlp (arquivo .whl do PyPI)
+# para YTDLP_DIR. Aqui, antes de importar o yt_dlp, mandamos o Python carregar
+# essa versão baixada no lugar da que veio dentro do .exe.
+class _WheelOverride:
+    def __init__(self, wheels):
+        self.wheels = wheels  # {"yt_dlp": "C:/.../yt_dlp-2026.12.6.whl", ...}
+
+    def find_spec(self, name, path=None, target=None):
+        top = name.partition(".")[0]
+        if top not in self.wheels:
+            return None
+        search = [self.wheels[top]] if name == top else path
+        return importlib.machinery.PathFinder.find_spec(name, search)
+
+
+def _load_updated_ytdlp():
+    try:
+        names = YTDLP_POINTER.read_text(encoding="utf-8").split()
+    except OSError:
+        return None
+    wheels = {}
+    for n in names:
+        p = YTDLP_DIR / n
+        if not p.is_file():
+            return None
+        wheels[n.split("-")[0]] = str(p)
+    if "yt_dlp" not in wheels:
+        return None
+    finder = _WheelOverride(wheels)
+    sys.meta_path.insert(0, finder)
+    return finder
+
+
+_override = _load_updated_ytdlp()
+try:
+    import yt_dlp
+except Exception:
+    # versão baixada com problema: volta para a que veio no programa
+    if _override:
+        sys.meta_path.remove(_override)
+        for m in [m for m in sys.modules if m.split(".")[0] in ("yt_dlp", "yt_dlp_ejs")]:
+            del sys.modules[m]
+        YTDLP_POINTER.unlink(missing_ok=True)
+    import yt_dlp
+
+YTDLP_VERSION = yt_dlp.version.__version__
+
+
+def _version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+def _cleanup_old_wheels():
+    """Apaga versões antigas que não estão mais em uso."""
+    try:
+        keep = set(YTDLP_POINTER.read_text(encoding="utf-8").split())
+    except OSError:
+        keep = set()
+    for f in YTDLP_DIR.glob("*.whl"):
+        if f.name not in keep:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
@@ -24,22 +106,21 @@ from PyQt6.QtWidgets import (
     QFileDialog, QFrame, QButtonGroup
 )
 
-APP_NAME = "DownloaderDosCria"
-IS_FROZEN = getattr(sys, "frozen", False)
-IS_WINDOWS = os.name == "nt"
 FFMPEG_EXE = "ffmpeg.exe" if IS_WINDOWS else "ffmpeg"
-
-# Pasta fixa para o FFmpeg (não depende de onde o .exe foi aberto)
-if IS_WINDOWS and os.environ.get("LOCALAPPDATA"):
-    DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / APP_NAME
-else:
-    DATA_DIR = Path.home() / f".{APP_NAME.lower()}"
 FFMPEG_DIR = DATA_DIR / "ffmpeg"
-
 FFMPEG_URLS = [
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
     "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
 ]
+
+# Deno: o yt-dlp precisa dele para resolver os desafios JavaScript do YouTube
+DENO_EXE = "deno.exe" if IS_WINDOWS else "deno"
+DENO_DIR = DATA_DIR / "deno"
+DENO_URLS = [
+    "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
+]
+
+PYPI_URL = "https://pypi.org/pypi/{}/json"
 
 # preset -> (tipo, formato padrão)
 PRESETS = {
@@ -62,14 +143,19 @@ def resource_path(rel):
     return base / rel
 
 
-def find_ffmpeg_in(folder):
+def find_exe_in(folder, exe=None):
+    exe = exe or FFMPEG_EXE
     folder = Path(folder)
     if not folder.exists():
         return None
     for root, _, files in os.walk(folder):
-        if FFMPEG_EXE in files:
+        if exe in files:
             return Path(root)
     return None
+
+
+def find_ffmpeg_in(folder):
+    return find_exe_in(folder, FFMPEG_EXE)
 
 
 class Signals(QObject):
@@ -78,6 +164,8 @@ class Signals(QObject):
     progress = pyqtSignal(int)
     busy = pyqtSignal(bool)
     ffmpeg_ready = pyqtSignal(str)
+    deno_ready = pyqtSignal(str)
+    restart_needed = pyqtSignal()
 
 
 class _QuietLogger:
@@ -110,6 +198,7 @@ class DownloaderApp(QWidget):
         self.output_path = None
         self.current_preset = "audio"
         self.ffmpeg_path = None
+        self.deno_path = None
         self.working = False
 
         self.signals = Signals()
@@ -117,11 +206,15 @@ class DownloaderApp(QWidget):
         self.signals.progress.connect(self.on_progress)
         self.signals.busy.connect(self.on_busy)
         self.signals.ffmpeg_ready.connect(self.on_ffmpeg_ready)
+        self.signals.deno_ready.connect(self.on_deno_ready)
+        self.signals.restart_needed.connect(self.on_restart_needed)
 
         self.setStyleSheet(self.styles())
         self.init_ui()
 
-        self.start_background(self.prepare_environment, update=False)
+        _cleanup_old_wheels()
+        # ao abrir já prepara tudo e procura atualização do yt-dlp sozinho
+        self.start_background(self.prepare_environment, update=True)
 
     # ---------------- UI ----------------
     def init_ui(self):
@@ -183,6 +276,16 @@ class DownloaderApp(QWidget):
             lambda: self.start_background(self.prepare_environment, update=True)
         )
         content.addWidget(self.update_btn)
+
+        self.restart_btn = QPushButton("🔄 Reiniciar para usar a versão nova")
+        self.restart_btn.setObjectName("restart")
+        self.restart_btn.clicked.connect(self.restart_app)
+        self.restart_btn.hide()
+        content.addWidget(self.restart_btn)
+
+        self.version_label = QLabel(f"yt-dlp {YTDLP_VERSION}")
+        self.version_label.setObjectName("version")
+        content.addWidget(self.version_label)
         content.addStretch()
 
         frame = QFrame()
@@ -208,6 +311,28 @@ class DownloaderApp(QWidget):
     def on_ffmpeg_ready(self, path):
         self.ffmpeg_path = Path(path) if path else None
 
+    def on_deno_ready(self, path):
+        self.deno_path = Path(path) if path else None
+
+    def on_restart_needed(self):
+        self.restart_btn.show()
+
+    def restart_app(self):
+        env = dict(os.environ)
+        # faz o .exe novo extrair seus arquivos do zero (PyInstaller onefile)
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        if IS_FROZEN:
+            cmd = [sys.executable] + sys.argv[1:]
+        else:
+            cmd = [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:]
+        flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if IS_WINDOWS else 0
+        try:
+            subprocess.Popen(cmd, env=env, close_fds=True, creationflags=flags)
+        except Exception as e:
+            self.on_status(f"⚠️ Não consegui reiniciar sozinho ({e}). Feche e abra o programa.")
+            return
+        QApplication.quit()
+
     def start_background(self, func, *args, **kwargs):
         if self.working:
             return
@@ -227,38 +352,116 @@ class DownloaderApp(QWidget):
     def prepare_environment(self, update=False):
         self.signals.status.emit("⚙️ Preparando sistema...")
 
-        if update:
-            self.update_ytdlp()
+        ytdlp_msg = self.update_ytdlp() if update else None
 
         ffmpeg = self.setup_ffmpeg()
         self.signals.ffmpeg_ready.emit(str(ffmpeg) if ffmpeg else "")
+        if not ffmpeg:
+            return  # a mensagem de erro do setup_ffmpeg continua na tela
 
-        if ffmpeg:
-            self.signals.status.emit("✅ Sistema pronto")
-        # se falhou, a mensagem de erro do setup_ffmpeg continua na tela
+        deno = self.setup_deno()
+        self.signals.deno_ready.emit(str(deno) if deno else "")
 
+        self.signals.progress.emit(0)
+        msg = ytdlp_msg or "✅ Sistema pronto"
+        if not deno:
+            msg += "  (⚠️ Deno não instalado: alguns vídeos do YouTube podem falhar)"
+        self.signals.status.emit(msg)
+
+    # ---------- atualização do yt-dlp (sem cmd/pip) ----------
     def update_ytdlp(self):
-        if IS_FROZEN:
-            # Dentro do .exe o yt-dlp está embutido; pip não consegue atualizá-lo.
-            self.signals.status.emit(
-                f"ℹ️ yt-dlp {yt_dlp.version.__version__} (embutido). "
-                "Para atualizar, gere o .exe de novo após 'pip install -U yt-dlp'."
-            )
-            return
-        self.signals.status.emit("⬇ Atualizando yt-dlp...")
+        """Baixa a última versão do yt-dlp do PyPI. Retorna a mensagem final."""
+        self.signals.status.emit("🔎 Procurando atualização do yt-dlp...")
         try:
-            r = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=NO_WINDOW,
-            )
-            if r.returncode == 0:
-                self.signals.status.emit("✅ yt-dlp atualizado (reabra o programa para usar a nova versão)")
-            else:
-                self.signals.status.emit("⚠️ Não foi possível atualizar o yt-dlp")
+            info = requests.get(PYPI_URL.format("yt-dlp"), timeout=15).json()
+            latest = info["info"]["version"]
+        except Exception:
+            return f"✅ Sistema pronto (sem internet para checar atualização — yt-dlp {YTDLP_VERSION})"
+
+        if _version_tuple(latest) <= _version_tuple(YTDLP_VERSION):
+            return f"✅ Sistema pronto — yt-dlp {YTDLP_VERSION} já é a versão mais nova"
+
+        # já baixou essa versão antes e só falta reiniciar?
+        try:
+            pendente = YTDLP_POINTER.read_text(encoding="utf-8")
+        except OSError:
+            pendente = ""
+        if f"yt_dlp-{latest}-" in pendente or f"yt_dlp-{latest}." in pendente:
+            self.signals.restart_needed.emit()
+            return f"✅ yt-dlp {latest} já baixado — clique em Reiniciar"
+
+        self.signals.status.emit(f"⬇ Baixando yt-dlp {latest}...")
+        YTDLP_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            ytdlp_whl = self._download_wheel(info, "yt_dlp/__init__.py")
+
+            # o yt-dlp exige uma versão exata do yt-dlp-ejs (scripts do YouTube)
+            arquivos = [ytdlp_whl.name]
+            with zipfile.ZipFile(ytdlp_whl) as z:
+                meta = next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
+                texto = z.read(meta).decode("utf-8", "replace")
+            pin = re.search(r"Requires-Dist:\s*yt-dlp-ejs\s*==\s*([\w.]+)", texto)
+            if pin:
+                ejs_info = requests.get(
+                    f"https://pypi.org/pypi/yt-dlp-ejs/{pin.group(1)}/json", timeout=15
+                ).json()
+                ejs_whl = self._download_wheel(ejs_info, "yt_dlp_ejs/__init__.py")
+                arquivos.append(ejs_whl.name)
         except Exception as e:
-            self.signals.status.emit(f"⚠️ Falha ao atualizar yt-dlp: {e}")
+            self.signals.progress.emit(0)
+            return f"⚠️ Não foi possível atualizar o yt-dlp ({e}). Usando {YTDLP_VERSION}."
+
+        # só aponta para a versão nova depois que tudo baixou certo
+        tmp = YTDLP_POINTER.with_suffix(".tmp")
+        tmp.write_text(" ".join(arquivos), encoding="utf-8")
+        tmp.replace(YTDLP_POINTER)
+
+        self.signals.restart_needed.emit()
+        return f"✅ yt-dlp {latest} baixado — clique em Reiniciar para usar"
+
+    def _download_wheel(self, pypi_info, must_contain):
+        wheel = next(
+            u for u in pypi_info["urls"]
+            if u["packagetype"] == "bdist_wheel" and u["filename"].endswith("-none-any.whl")
+        )
+        dest = YTDLP_DIR / wheel["filename"]
+        if dest.exists() and zipfile.is_zipfile(dest):
+            return dest
+        part = dest.with_suffix(".part")
+        if not self._download_file(wheel["url"], part, "zip"):
+            raise IOError(f"falha ao baixar {wheel['filename']}")
+        with zipfile.ZipFile(part) as z:
+            if must_contain not in z.namelist():
+                part.unlink(missing_ok=True)
+                raise IOError(f"{wheel['filename']} inválido")
+        part.replace(dest)
+        return dest
+
+    # ---------- Deno (necessário para o YouTube) ----------
+    def setup_deno(self):
+        found = shutil.which("deno")
+        if found:
+            return Path(found)
+        local = find_exe_in(DENO_DIR, DENO_EXE)
+        if local:
+            return local / DENO_EXE
+        if not IS_WINDOWS:
+            return None
+
+        self.signals.status.emit("⬇ Baixando Deno (só na primeira vez)...")
+        DENO_DIR.mkdir(parents=True, exist_ok=True)
+        zip_path = DENO_DIR / "deno.zip"
+        if not any(self._download_file(u, zip_path, "zip") for u in DENO_URLS):
+            return None
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                z.extractall(DENO_DIR)
+        except Exception:
+            return None
+        finally:
+            zip_path.unlink(missing_ok=True)
+        local = find_exe_in(DENO_DIR, DENO_EXE)
+        return local / DENO_EXE if local else None
 
     def setup_ffmpeg(self):
         # 1. já existe no sistema?
@@ -282,7 +485,8 @@ class DownloaderApp(QWidget):
         part_path = FFMPEG_DIR / "ffmpeg.zip.part"
 
         for url in FFMPEG_URLS:
-            if self._download_zip(url, part_path):
+            self.signals.status.emit("⬇ Baixando FFmpeg (só na primeira vez)...")
+            if self._download_file(url, part_path):
                 part_path.replace(zip_path)
                 break
         else:
@@ -307,9 +511,8 @@ class DownloaderApp(QWidget):
             self.signals.status.emit("❌ FFmpeg extraído, mas ffmpeg.exe não foi encontrado")
         return found
 
-    def _download_zip(self, url, dest):
+    def _download_file(self, url, dest, kind="zip"):
         """Baixa e confere se o arquivo veio inteiro e é um zip válido."""
-        self.signals.status.emit("⬇ Baixando FFmpeg (só na primeira vez)...")
         try:
             with requests.get(url, stream=True, timeout=30) as r:
                 r.raise_for_status()
@@ -324,7 +527,7 @@ class DownloaderApp(QWidget):
 
             if total and done != total:
                 raise IOError(f"download incompleto ({done} de {total} bytes)")
-            if not zipfile.is_zipfile(dest):
+            if kind == "zip" and not zipfile.is_zipfile(dest):
                 raise IOError("arquivo baixado não é um zip válido")
             return True
         except Exception as e:
@@ -407,7 +610,11 @@ class DownloaderApp(QWidget):
             "no_color": True,
             "noplaylist": True,
             "windowsfilenames": True,
+            # se o yt-dlp-ejs local não servir, permite baixar os scripts do GitHub
+            "remote_components": ["ejs:github"],
         }
+        if self.deno_path:
+            opts["js_runtimes"] = {"deno": {"path": str(self.deno_path)}}
 
         if preset == "audio":
             opts["format"] = "bestaudio/best"
@@ -461,6 +668,17 @@ class DownloaderApp(QWidget):
         QPushButton:checked {
             background-color: #1DB954;
             color: black;
+        }
+
+        QPushButton#restart {
+            background-color: #1DB954;
+            color: black;
+            font-weight: bold;
+        }
+
+        QLabel#version {
+            color: #777;
+            font-size: 11px;
         }
 
         QPushButton:disabled {
