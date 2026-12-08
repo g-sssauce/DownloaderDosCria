@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
     QFileDialog, QFrame, QButtonGroup
 )
 
-APP_NAME = "DownloaderPRO"
+APP_NAME = "DownloaderDosCria"
 IS_FROZEN = getattr(sys, "frozen", False)
 IS_WINDOWS = os.name == "nt"
 FFMPEG_EXE = "ffmpeg.exe" if IS_WINDOWS else "ffmpeg"
@@ -98,7 +98,7 @@ class DownloaderApp(QWidget):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("Downloader PRO")
+        self.setWindowTitle("Downloader dos Cria")
         # abre quadrada e centralizada na tela
         self.resize(650, 300)
         tela = QApplication.primaryScreen().availableGeometry()

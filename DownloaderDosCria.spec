@@ -1,19 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
-binaries = []
-hiddenimports = []
-tmp_ret = collect_all('yt_dlp')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+yt_datas, yt_bins, yt_hidden = collect_all('yt_dlp')
 
 
 a = Analysis(
     ['DownloaderDosCria.py'],
     pathex=[],
-    binaries=binaries,
-    datas=datas,
-    hiddenimports=hiddenimports,
+    binaries=yt_bins,
+    datas=[('Downloads.ico', '.')] + yt_datas,
+    hiddenimports=yt_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -42,4 +38,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon='Downloads.ico',
 )
