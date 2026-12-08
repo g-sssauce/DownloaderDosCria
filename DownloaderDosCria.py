@@ -99,7 +99,10 @@ class DownloaderApp(QWidget):
         super().__init__()
 
         self.setWindowTitle("Downloader PRO")
-        self.setGeometry(100, 100, 1000, 600)
+        # abre quadrada e centralizada na tela
+        self.resize(650, 300)
+        tela = QApplication.primaryScreen().availableGeometry()
+        self.move(tela.center() - self.rect().center())
         icon = resource_path("Downloads.ico")
         if icon.exists():
             self.setWindowIcon(QIcon(str(icon)))
